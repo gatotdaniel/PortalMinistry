@@ -1274,45 +1274,234 @@
   <div id="toast-container" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0"></div>
 
   <!-- ===================================================================== -->
+  <!-- GLOBAL SEARCHABLE SELECT POPOVER (SEMUA DROPDOWN DI SEMUA ROLE)       -->
+  <!-- ===================================================================== -->
+  <div id="global-select-popover" onclick="event.stopPropagation()"
+    class="hidden fixed z-[9999] bg-white rounded-xl border border-slate-200 shadow-2xl overflow-hidden">
+    <div class="p-2 border-b border-slate-100 bg-slate-50">
+      <div class="relative">
+        <i data-lucide="search" class="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+        <input type="text" id="global-select-search-input" placeholder="Cari pilihan..."
+          oninput="filterGlobalSelectOptions(this.value)"
+          onkeydown="handleGlobalSelectKeydown(event)"
+          class="w-full rounded-lg border border-slate-200 bg-white pl-8 pr-2.5 py-1.5 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none">
+      </div>
+    </div>
+    <div id="global-select-options-list" class="max-h-56 overflow-y-auto overscroll-contain divide-y divide-slate-50"></div>
+  </div>
+
+  <!-- ===================================================================== -->
   <!-- JAVASCRIPT APPLICATION LOGIC + SUPABASE + SERVER-TIME CUTOFF          -->
   <!-- ===================================================================== -->
   <script>
     // =========================================================================
-    // KONFIGURASI SUPABASE
+    // KONFIGURASI SUPABASE & STORAGE
     // =========================================================================
     const SUPABASE_URL = 'https://ekigssdfleuabmyvkejy.supabase.co';
     const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImVraWdzc2RmbGV1YWJteXZrZWp5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU2NDQ5ODMsImV4cCI6MjExMTIyMDk4M30.czP5n_6Nl1GnfjGmzZEQv9twzRihrfVOs_kqHOUjbyg';
+    const STORAGE_KEY = 'portal_ministry_v11_complete';
 
-    const STORAGE_KEY = 'pelayanansync_v10_cutoff_ready';
     let supabaseClient = null;
     let isSupabaseConnected = false;
     let openMinisterPickerId = null;
 
-    // Offset waktu server (ms) = Waktu Server Supabase - Date.now() lokal
-    let serverTimeOffsetMs = 0;
+    // =========================================================================
+    // SERVER TIME SYNC (WIB / UTC+7) & CUTOFF TANGGAL 22
+    // =========================================================================
+    let serverTimeOffsetMs = 0; // Selisih waktu server dengan waktu lokal perangkat
+    let simulatedWibIso = null; // Jika diisi admin untuk testing
 
-    function getResolvedSupabaseCredentials() {
-      if (
-        SUPABASE_URL &&
-        SUPABASE_URL !== 'YOUR_SUPABASE_URL' &&
-        SUPABASE_ANON_KEY &&
-        SUPABASE_ANON_KEY !== 'YOUR_SUPABASE_ANON_KEY'
-      ) {
-        const cleanUrl = SUPABASE_URL.trim().replace(/\/rest\/v1\/?$/i, '').replace(/\/+$/, '');
-        return { url: cleanUrl, key: SUPABASE_ANON_KEY.trim() };
-      }
-      return null;
+    const MONTH_NAMES_ID = [
+      'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+      'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'
+    ];
+    const MONTH_SHORT_ID = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+    const ROMAN_NUMERALS = ['I', 'II', 'III', 'IV', 'V'];
+
+    function getRealServerNow() {
+      return new Date(Date.now() + serverTimeOffsetMs);
     }
 
+    function getEffectiveNow() {
+      if (simulatedWibIso) {
+        // Parse simulatedWibIso sebagai WIB (+07:00)
+        const parsed = new Date(simulatedWibIso + ':00+07:00');
+        if (!isNaN(parsed.getTime())) return parsed;
+      }
+      return getRealServerNow();
+    }
+
+    function getWibParts(dateObj) {
+      // Konversi ke UTC+7 secara deterministik tanpa bergantung timezone OS
+      const utcMs = dateObj.getTime() + (dateObj.getTimezoneOffset() * 60000);
+      const wibDate = new Date(utcMs + (7 * 3600000));
+      return {
+        year: wibDate.getFullYear(),
+        month: wibDate.getMonth(), // 0-11
+        day: wibDate.getDate(),
+        hour: wibDate.getHours(),
+        minute: wibDate.getMinutes(),
+        dateObj: wibDate
+      };
+    }
+
+    function formatWibDateTime(dateObj) {
+      const p = getWibParts(dateObj);
+      const pad = n => String(n).padStart(2, '0');
+      return `${p.day} ${MONTH_SHORT_ID[p.month]} ${p.year} ${pad(p.hour)}:${pad(p.minute)} WIB`;
+    }
+
+    function parsePeriodMonthYear(periodName) {
+      const clean = (periodName || '').trim().toLowerCase();
+      const yearMatch = clean.match(/(20\d{2})/);
+      const year = yearMatch ? parseInt(yearMatch[1], 10) : null;
+
+      const monthAliases = [
+        ['januari', 'january', 'jan'],
+        ['februari', 'february', 'feb'],
+        ['maret', 'march', 'mar'],
+        ['april', 'apr'],
+        ['mei', 'may'],
+        ['juni', 'june', 'jun'],
+        ['juli', 'july', 'jul'],
+        ['agustus', 'august', 'agu', 'agt', 'aug'],
+        ['september', 'sep', 'sept'],
+        ['oktober', 'october', 'okt', 'oct'],
+        ['november', 'nov'],
+        ['desember', 'december', 'des', 'dec']
+      ];
+
+      let monthIndex = -1;
+      for (let m = 0; m < monthAliases.length; m++) {
+        if (monthAliases[m].some(alias => clean.includes(alias))) {
+          monthIndex = m;
+          break;
+        }
+      }
+      if (monthIndex === -1 || !year) return null;
+      return { monthIndex, year };
+    }
+
+    // Batas Cutoff: Tanggal 22 pukul 23:59:59 WIB pada bulan sebelum periode pelayanan (H-1)
+    function getPeriodCutoffInfo(period) {
+      if (!period) return { isClosed: false, deadlineLabel: '-', deadlineDate: null };
+      const parsed = parsePeriodMonthYear(period.name);
+      if (!parsed) return { isClosed: false, deadlineLabel: 'Tgl 22 Bulan Sebelumnya', deadlineDate: null };
+
+      let cutoffMonth = parsed.monthIndex - 1;
+      let cutoffYear = parsed.year;
+      if (cutoffMonth < 0) {
+        cutoffMonth = 11;
+        cutoffYear -= 1;
+      }
+
+      // 22 [cutoffMonth] [cutoffYear] 23:59:59 WIB -> dalam UTC adalah 16:59:59 UTC
+      const deadlineUtcMs = Date.UTC(cutoffYear, cutoffMonth, 22, 16, 59, 59, 999);
+      const deadlineDate = new Date(deadlineUtcMs);
+      const now = getEffectiveNow();
+      const isClosed = now.getTime() > deadlineUtcMs;
+      const deadlineLabel = `22 ${MONTH_SHORT_ID[cutoffMonth]} ${cutoffYear} 23:59 WIB`;
+
+      return { isClosed, deadlineLabel, deadlineDate, cutoffMonth, cutoffYear };
+    }
+
+    async function syncServerClockFromSupabase() {
+      if (!SUPABASE_URL) return;
+      try {
+        const res = await fetch(`${SUPABASE_URL}/rest/v1/`, {
+          method: 'HEAD',
+          headers: { apikey: SUPABASE_ANON_KEY }
+        });
+        const dateHeader = res.headers.get('date');
+        if (dateHeader) {
+          const serverMs = Date.parse(dateHeader);
+          if (!isNaN(serverMs)) {
+            serverTimeOffsetMs = serverMs - Date.now();
+          }
+        }
+      } catch (err) {
+        console.warn('Menggunakan fallback jam perangkat karena gagal membaca header Date server:', err);
+      }
+      updateServerClockIndicators();
+    }
+
+    function updateServerClockIndicators() {
+      const now = getEffectiveNow();
+      const adminBtnLabel = document.getElementById('sim-date-btn-label');
+      const adminBtn = document.getElementById('btn-open-sim-date');
+      if (adminBtnLabel && adminBtn) {
+        if (simulatedWibIso) {
+          adminBtnLabel.textContent = `Simulasi: ${formatWibDateTime(now)}`;
+          adminBtn.className = 'inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold shadow-2xs transition cursor-pointer';
+        } else {
+          adminBtnLabel.textContent = formatWibDateTime(now);
+          adminBtn.className = 'inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold shadow-2xs transition cursor-pointer';
+        }
+      }
+
+      const pelayanClockBadge = document.getElementById('pelayan-server-clock-badge');
+      if (pelayanClockBadge) {
+        pelayanClockBadge.textContent = formatWibDateTime(now);
+      }
+    }
+
+    function openSimulateDateModal() {
+      const period = getActivePeriod();
+      const cutoffInfo = getPeriodCutoffInfo(period);
+      document.getElementById('sim-real-server-time').textContent = formatWibDateTime(getRealServerNow());
+      document.getElementById('sim-effective-time').textContent = formatWibDateTime(getEffectiveNow());
+      document.getElementById('sim-active-period-cutoff').textContent = cutoffInfo.deadlineLabel;
+
+      const p = getWibParts(getEffectiveNow());
+      const pad = n => String(n).padStart(2, '0');
+      document.getElementById('sim-datetime-input').value = `${p.year}-${pad(p.month + 1)}-${pad(p.day)}T${pad(p.hour)}:${pad(p.minute)}`;
+
+      const modal = document.getElementById('modal-simulate-date');
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+    }
+
+    function applyQuickSimPreset(mode) {
+      const period = getActivePeriod();
+      const cutoffInfo = getPeriodCutoffInfo(period);
+      const pad = n => String(n).padStart(2, '0');
+      if (cutoffInfo.cutoffYear !== undefined) {
+        const day = mode === 'before' ? '21' : '23';
+        const hour = mode === 'before' ? '14:00' : '08:00';
+        document.getElementById('sim-datetime-input').value =
+          `${cutoffInfo.cutoffYear}-${pad(cutoffInfo.cutoffMonth + 1)}-${day}T${hour}`;
+      }
+    }
+
+    function saveSimulatedDate() {
+      const val = document.getElementById('sim-datetime-input').value;
+      if (!val) return;
+      simulatedWibIso = val;
+      updateServerClockIndicators();
+      closeModal('modal-simulate-date');
+      routeAuthenticatedUser();
+      showToast('Simulasi Waktu Aktif', `Sistem kini menggunakan waktu uji: ${formatWibDateTime(getEffectiveNow())}`, 'info');
+    }
+
+    function resetSimulatedDate() {
+      simulatedWibIso = null;
+      updateServerClockIndicators();
+      closeModal('modal-simulate-date');
+      routeAuthenticatedUser();
+      showToast('Waktu Server Asli', 'Sistem kembali mengikuti waktu server WIB sebenarnya.', 'success');
+    }
+
+    // =========================================================================
+    // SUPABASE CLIENT & SYNCHRONIZATION
+    // =========================================================================
     function initSupabaseClient() {
-      const creds = getResolvedSupabaseCredentials();
-      if (!creds || !window.supabase) {
+      if (!SUPABASE_URL || !SUPABASE_ANON_KEY || !window.supabase) {
         supabaseClient = null;
         isSupabaseConnected = false;
         return false;
       }
       try {
-        supabaseClient = window.supabase.createClient(creds.url, creds.key);
+        supabaseClient = window.supabase.createClient(SUPABASE_URL.trim(), SUPABASE_ANON_KEY.trim());
         isSupabaseConnected = true;
       } catch (err) {
         console.error('Supabase init error:', err);
@@ -1325,25 +1514,7 @@
     async function syncAllFromSupabase(showErrorToast = false) {
       if (!supabaseClient) return false;
       try {
-        // Sinkronisasi jam atomik server via HTTP Date header Supabase
-        try {
-          const creds = getResolvedSupabaseCredentials();
-          if (creds) {
-            const headRes = await fetch(`${creds.url}/rest/v1/`, {
-              method: 'HEAD',
-              headers: { apikey: creds.key }
-            });
-            const serverDateHeader = headRes.headers.get('date');
-            if (serverDateHeader) {
-              const serverMs = new Date(serverDateHeader).getTime();
-              if (!Number.isNaN(serverMs)) {
-                serverTimeOffsetMs = serverMs - Date.now();
-              }
-            }
-          }
-        } catch (clockErr) {
-          console.warn('Clock sync fallback to local:', clockErr);
-        }
+        await syncServerClockFromSupabase();
 
         const [
           resMinistries,
@@ -1372,18 +1543,6 @@
         ].find(Boolean);
 
         if (firstErr) throw firstErr;
-
-        // Auto-seed jika database Supabase masih benar-benar kosong
-        if ((!resUsers.data || resUsers.data.length === 0) && (!resMinistries.data || resMinistries.data.length === 0)) {
-          await Promise.all([
-            ...DEFAULT_MINISTRIES.map(m => dbUpsertMinistry(m)),
-            ...DEFAULT_TEMPLATES.map(t => dbUpsertTemplate(t)),
-            ...DEFAULT_IBADAH.map(i => dbUpsertIbadah(i)),
-            ...DEFAULT_USERS.map(u => dbUpsertUser(u)),
-            ...DEFAULT_PERIODS.map(p => dbUpsertPeriod(p))
-          ]);
-          return true;
-        }
 
         if (resMinistries.data && resMinistries.data.length > 0) {
           appState.ministries = resMinistries.data.map(r => ({ id: r.id, name: r.name }));
@@ -1463,12 +1622,12 @@
         }
 
         ensureUserAvailabilityEntries();
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+        saveState();
         return true;
       } catch (err) {
         console.error('Supabase sync error:', err);
         if (showErrorToast) {
-          showToast('Gagal Sinkronisasi Supabase', err.message || 'Periksa tabel SQL dan hak akses Supabase.', 'warning');
+          showToast('Gagal Sinkronisasi Supabase', err.message || 'Periksa tabel SQL & permission Supabase.', 'warning');
         }
         return false;
       }
@@ -1498,6 +1657,21 @@
       ]);
     }
 
+    async function dbUpsertAvailability(periodId, userId, weekRows) {
+      if (!supabaseClient) return;
+      const payload = weekRows.map((item, wIdx) => ({
+        period_id: periodId,
+        user_id: userId,
+        week_index: wIdx,
+        status: item.status,
+        reason: item.reason || '',
+        submitted: Boolean(item.submitted),
+        updated_at: new Date().toISOString()
+      }));
+      const { error } = await supabaseClient.from('ps_availability').upsert(payload);
+      if (error) console.error('dbUpsertAvailability:', error);
+    }
+
     async function dbUpsertPeriod(p) {
       if (!supabaseClient) return;
       const { error } = await supabaseClient.from('ps_periods').upsert({
@@ -1519,20 +1693,6 @@
         supabaseClient.from('ps_week_slot_configs').delete().eq('period_id', periodId),
         supabaseClient.from('ps_schedules').delete().eq('period_id', periodId)
       ]);
-    }
-
-    async function dbUpsertAvailability(periodId, userId, rows) {
-      if (!supabaseClient || !Array.isArray(rows)) return;
-      const payload = rows.map((r, idx) => ({
-        period_id: periodId,
-        user_id: userId,
-        week_index: idx,
-        status: r.status || 'available',
-        reason: r.reason || '',
-        submitted: Boolean(r.submitted)
-      }));
-      const { error } = await supabaseClient.from('ps_availability').upsert(payload);
-      if (error) console.error('dbUpsertAvailability:', error);
     }
 
     async function dbSaveWeekSlots(periodId, ibadahId, weekIdx, slots) {
@@ -1595,6 +1755,9 @@
       await supabaseClient.from('ps_templates').delete().eq('id', id);
     }
 
+    // =========================================================================
+    // DEFAULT DATA & STATE MANAGEMENT
+    // =========================================================================
     const DEFAULT_MINISTRIES = [
       { id: 'm1', name: 'Worship Leader' },
       { id: 'm2', name: 'Singer' },
@@ -1683,168 +1846,11 @@
       periods: JSON.parse(JSON.stringify(DEFAULT_PERIODS)),
       availability: {},
       weekSlotConfigs: {},
-      schedules: {},
-      simulatedNowIso: null
+      schedules: {}
     };
 
     let matrixOverrideContext = { userId: null, weekIdx: 0, status: 'available' };
 
-    // =========================================================================
-    // LOGIKA WAKTU SERVER (WIB / UTC+7) & ATURAN CUTOFF TANGGAL 22
-    // =========================================================================
-    const MONTH_NAMES_ID = [
-      'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
-      'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'
-    ];
-    const MONTH_SHORT_ID = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
-    const ROMAN_NUMERALS = ['I', 'II', 'III', 'IV', 'V'];
-
-    function getTrueServerNow() {
-      return new Date(Date.now() + serverTimeOffsetMs);
-    }
-
-    function getEffectiveNow() {
-      if (appState.simulatedNowIso) {
-        const sim = new Date(appState.simulatedNowIso);
-        if (!Number.isNaN(sim.getTime())) return sim;
-      }
-      return getTrueServerNow();
-    }
-
-    function getWibComponents(dateObj) {
-      const wibMs = dateObj.getTime() + 7 * 60 * 60 * 1000;
-      const d = new Date(wibMs);
-      return {
-        year: d.getUTCFullYear(),
-        month: d.getUTCMonth(),
-        day: d.getUTCDate(),
-        hour: d.getUTCHours(),
-        minute: d.getUTCMinutes()
-      };
-    }
-
-    function formatWibDateTime(dateObj) {
-      const c = getWibComponents(dateObj);
-      const pad = n => String(n).padStart(2, '0');
-      return `${c.day} ${MONTH_SHORT_ID[c.month]} ${c.year}, ${pad(c.hour)}:${pad(c.minute)} WIB`;
-    }
-
-    function parsePeriodYearMonth(periodName) {
-      const clean = (periodName || '').trim().toLowerCase();
-      const yearMatch = clean.match(/(20\d{2})/);
-      const year = yearMatch ? parseInt(yearMatch[1], 10) : getWibComponents(getEffectiveNow()).year;
-      const monthAliases = [
-        ['januari', 'january', 'jan'],
-        ['februari', 'february', 'feb'],
-        ['maret', 'march', 'mar'],
-        ['april', 'apr'],
-        ['mei', 'may'],
-        ['juni', 'june', 'jun'],
-        ['juli', 'july', 'jul'],
-        ['agustus', 'august', 'agu', 'agt', 'aug'],
-        ['september', 'sep', 'sept'],
-        ['oktober', 'october', 'okt', 'oct'],
-        ['november', 'nov'],
-        ['desember', 'december', 'des', 'dec']
-      ];
-      let monthIndex = -1;
-      for (let m = 0; m < monthAliases.length; m++) {
-        if (monthAliases[m].some(alias => clean.includes(alias))) {
-          monthIndex = m;
-          break;
-        }
-      }
-      return monthIndex === -1 ? null : { year, monthIndex };
-    }
-
-    function getPeriodCutoffInfo(period) {
-      const parsed = parsePeriodYearMonth(period?.name || '');
-      if (!parsed) {
-        return { isPassed: false, deadlineLabel: 'Tanggal 22 H-1', cutoffYear: 2026, cutoffMonth: 10 };
-      }
-      let cutoffYear = parsed.year;
-      let cutoffMonth = parsed.monthIndex - 1;
-      if (cutoffMonth < 0) {
-        cutoffMonth = 11;
-        cutoffYear -= 1;
-      }
-
-      const deadlineUtcMs = Date.UTC(cutoffYear, cutoffMonth, 22, 16, 59, 59, 999);
-      const nowMs = getEffectiveNow().getTime();
-      const isPassed = nowMs > deadlineUtcMs;
-
-      return {
-        isPassed,
-        deadlineLabel: `22 ${MONTH_NAMES_ID[cutoffMonth]} ${cutoffYear} (23:59 WIB)`,
-        cutoffYear,
-        cutoffMonth
-      };
-    }
-
-    function updateSimDateHeaderBadge() {
-      const btnLabel = document.getElementById('sim-date-btn-label');
-      const btn = document.getElementById('btn-open-sim-date');
-      if (!btnLabel || !btn) return;
-      const nowWib = formatWibDateTime(getEffectiveNow());
-      if (appState.simulatedNowIso) {
-        btnLabel.textContent = `Simulasi: ${nowWib}`;
-        btn.className = 'inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold shadow-2xs transition cursor-pointer';
-      } else {
-        btnLabel.textContent = nowWib;
-        btn.className = 'inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold shadow-2xs transition cursor-pointer';
-      }
-    }
-
-    function openSimulateDateModal() {
-      const period = getActivePeriod();
-      const cutoff = getPeriodCutoffInfo(period);
-      document.getElementById('sim-real-server-time').textContent = formatWibDateTime(getTrueServerNow());
-      document.getElementById('sim-effective-time').textContent = formatWibDateTime(getEffectiveNow());
-      document.getElementById('sim-active-period-cutoff').textContent = cutoff.deadlineLabel;
-
-      const c = getWibComponents(getEffectiveNow());
-      const pad = n => String(n).padStart(2, '0');
-      document.getElementById('sim-datetime-input').value = `${c.year}-${pad(c.month + 1)}-${pad(c.day)}T${pad(c.hour)}:${pad(c.minute)}`;
-
-      const modal = document.getElementById('modal-simulate-date');
-      modal.classList.remove('hidden');
-      modal.classList.add('flex');
-    }
-
-    function applyQuickSimPreset(mode) {
-      const period = getActivePeriod();
-      const cutoff = getPeriodCutoffInfo(period);
-      const pad = n => String(n).padStart(2, '0');
-      const day = mode === 'before' ? 21 : 23;
-      const hour = mode === 'before' ? '14:00' : '08:00';
-      document.getElementById('sim-datetime-input').value =
-        `${cutoff.cutoffYear}-${pad(cutoff.cutoffMonth + 1)}-${pad(day)}T${hour}`;
-    }
-
-    function saveSimulatedDate() {
-      const val = document.getElementById('sim-datetime-input').value;
-      if (!val) return;
-      const parsed = new Date(`${val}:00+07:00`);
-      if (Number.isNaN(parsed.getTime())) return;
-
-      appState.simulatedNowIso = parsed.toISOString();
-      saveState();
-      closeModal('modal-simulate-date');
-      routeAuthenticatedUser();
-      showToast('Simulasi Tanggal Aktif', `Waktu sistem disimulasikan ke ${formatWibDateTime(parsed)}.`, 'info');
-    }
-
-    function resetSimulatedDate() {
-      appState.simulatedNowIso = null;
-      saveState();
-      closeModal('modal-simulate-date');
-      routeAuthenticatedUser();
-      showToast('Waktu Server Dipulihkan', 'Sistem kembali menggunakan waktu server WIB yang sebenarnya.', 'success');
-    }
-
-    // =========================================================================
-    // STATE HELPERS
-    // =========================================================================
     function loadState() {
       try {
         const raw = localStorage.getItem(STORAGE_KEY);
@@ -2115,6 +2121,7 @@
       authScreen.classList.add('hidden');
       ensureUserAvailabilityEntries();
       populatePeriodSelects();
+      updateServerClockIndicators();
 
       const isApprovedPetugas = user.role === 'Petugas' && user.approvalStatus === 'approved';
       if (isApprovedPetugas && appState.petugasPortalMode === 'admin') {
@@ -2122,7 +2129,6 @@
         petugasScreen.classList.remove('hidden');
         document.getElementById('sidebar-user-name').textContent = user.name;
         document.getElementById('sidebar-user-username').textContent = '@' + user.username;
-        updateSimDateHeaderBadge();
         navigateAdminPage(appState.activeAdminPage || 'matrix');
       } else {
         petugasScreen.classList.add('hidden');
@@ -2139,34 +2145,10 @@
     // PERIODE BULAN (SELECT, ADD, EDIT, DELETE - 4 ATAU 5 MINGGU)
     // =========================================================================
     function computeSundaysForMonthYear(labelText) {
-      const clean = (labelText || '').trim().toLowerCase();
-      const yearMatch = clean.match(/(20\d{2})/);
-      const year = yearMatch ? parseInt(yearMatch[1], 10) : getWibComponents(getEffectiveNow()).year;
+      const parsed = parsePeriodMonthYear(labelText);
+      if (!parsed) return null;
 
-      const monthAliases = [
-        ['januari', 'january', 'jan'],
-        ['februari', 'february', 'feb'],
-        ['maret', 'march', 'mar'],
-        ['april', 'apr'],
-        ['mei', 'may'],
-        ['juni', 'june', 'jun'],
-        ['juli', 'july', 'jul'],
-        ['agustus', 'august', 'agu', 'agt', 'aug'],
-        ['september', 'sep', 'sept'],
-        ['oktober', 'october', 'okt', 'oct'],
-        ['november', 'nov'],
-        ['desember', 'december', 'des', 'dec']
-      ];
-
-      let monthIndex = -1;
-      for (let m = 0; m < monthAliases.length; m++) {
-        if (monthAliases[m].some(alias => clean.includes(alias))) {
-          monthIndex = m;
-          break;
-        }
-      }
-      if (monthIndex === -1) return null;
-
+      const { monthIndex, year } = parsed;
       const sundays = [];
       const daysInMonth = new Date(year, monthIndex + 1, 0).getDate();
       for (let day = 1; day <= daysInMonth; day++) {
@@ -2186,15 +2168,13 @@
     function suggestNextMonthPeriod() {
       const lastPeriod = appState.periods[appState.periods.length - 1];
       if (!lastPeriod) {
-        const now = getWibComponents(getEffectiveNow());
-        const name = `${MONTH_NAMES_ID[now.month]} ${now.year}`;
+        const now = getEffectiveNow();
+        const name = `${MONTH_NAMES_ID[now.getMonth()]} ${now.getFullYear()}`;
         return { name, weeks: computeSundaysForMonthYear(name) || [] };
       }
-      const clean = lastPeriod.name.toLowerCase();
-      const yearMatch = clean.match(/(20\d{2})/);
-      let year = yearMatch ? parseInt(yearMatch[1], 10) : 2026;
-      let mIdx = MONTH_NAMES_ID.findIndex(m => clean.includes(m.toLowerCase()));
-      if (mIdx === -1) mIdx = 11;
+      const parsed = parsePeriodMonthYear(lastPeriod.name);
+      let year = parsed ? parsed.year : 2026;
+      let mIdx = parsed ? parsed.monthIndex : 11;
       mIdx += 1;
       if (mIdx > 11) {
         mIdx = 0;
@@ -2214,8 +2194,14 @@
 
       const s1 = document.getElementById('petugas-period-select');
       const s2 = document.getElementById('pelayan-period-select');
-      if (s1) s1.innerHTML = optionsHtml;
-      if (s2) s2.innerHTML = optionsHtml;
+      if (s1) {
+        s1.innerHTML = optionsHtml;
+        syncSearchableSelectButton(s1);
+      }
+      if (s2) {
+        s2.innerHTML = optionsHtml;
+        syncSearchableSelectButton(s2);
+      }
     }
 
     function handlePeriodChange(periodId) {
@@ -2395,7 +2381,7 @@
     }
 
     // =========================================================================
-    // PORTAL PELAYAN (STANDALONE MOBILE VIEW + CUTOFF TGL 22)
+    // PORTAL PELAYAN (STANDALONE MOBILE VIEW + CUTOFF TANGGAL 22 LOCK)
     // =========================================================================
     function switchPetugasPortalMode(mode) {
       appState.petugasPortalMode = mode;
@@ -2427,26 +2413,35 @@
       const period = getActivePeriod();
       if (!user || !period) return;
 
-      const cutoff = getPeriodCutoffInfo(period);
-      const isCutoffLocked = cutoff.isPassed;
-
       document.getElementById('pelayan-header-name').textContent = user.name;
       document.getElementById('pelayan-header-username').textContent = user.username;
       document.getElementById('pelayan-header-ministries').innerHTML = (user.ministries || []).map(m =>
         `<span class="px-2 py-0.5 rounded-full bg-white/15 text-white text-[10px] font-semibold">${escapeHtml(m)}</span>`
       ).join('');
 
-      document.getElementById('pelayan-cutoff-deadline-label').textContent = cutoff.deadlineLabel;
-      document.getElementById('pelayan-server-clock-badge').textContent =
-        (appState.simulatedNowIso ? 'SIM ' : '') + formatWibDateTime(getEffectiveNow());
-
-      const lockedBanner = document.getElementById('pelayan-cutoff-locked-banner');
-      if (isCutoffLocked) lockedBanner.classList.remove('hidden');
-      else lockedBanner.classList.add('hidden');
-
       const pendingBanner = document.getElementById('pelayan-pending-approval-banner');
       if (user.role === 'Petugas' && user.approvalStatus === 'pending') pendingBanner.classList.remove('hidden');
       else pendingBanner.classList.add('hidden');
+
+      const cutoffInfo = getPeriodCutoffInfo(period);
+      const isLocked = cutoffInfo.isClosed;
+
+      document.getElementById('pelayan-cutoff-deadline-label').textContent = cutoffInfo.deadlineLabel;
+      updateServerClockIndicators();
+
+      const lockedBanner = document.getElementById('pelayan-cutoff-locked-banner');
+      const saveBtn = document.getElementById('pelayan-save-avail-btn');
+      if (isLocked) {
+        lockedBanner.classList.remove('hidden');
+        saveBtn.disabled = true;
+        saveBtn.className = 'w-full py-3 rounded-xl bg-slate-300 text-slate-500 font-display font-bold text-xs flex items-center justify-center gap-2 cursor-not-allowed';
+        saveBtn.innerHTML = `<i data-lucide="lock" class="w-4 h-4"></i><span>Terkunci (Lewat Batas Tanggal 22)</span>`;
+      } else {
+        lockedBanner.classList.add('hidden');
+        saveBtn.disabled = false;
+        saveBtn.className = 'w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 active:scale-[0.99] text-white font-display font-bold text-xs shadow-lg shadow-indigo-600/20 flex items-center justify-center gap-2 transition cursor-pointer';
+        saveBtn.innerHTML = `<i data-lucide="check-circle-2" class="w-4 h-4"></i><span>Simpan Konfirmasi Pelayanan</span>`;
+      }
 
       const userAvail = appState.availability[period.id]?.[user.id] || [];
       const allSubmitted = userAvail.length > 0 && userAvail.every(w => w.submitted);
@@ -2455,7 +2450,7 @@
       if (allSubmitted) {
         statusPill.textContent = 'Terkonfirmasi';
         statusPill.className = 'text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700';
-      } else if (isCutoffLocked) {
+      } else if (isLocked) {
         statusPill.textContent = 'Auto-Siap (Cutoff Tgl 22)';
         statusPill.className = 'text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700';
       } else {
@@ -2465,51 +2460,39 @@
 
       const weeksListEl = document.getElementById('pelayan-weeks-list');
       weeksListEl.innerHTML = period.weeks.map((week, idx) => {
-        const entry = userAvail[idx] || { status: 'available', reason: '', submitted: false };
-        const effectiveStatus = (!entry.submitted && isCutoffLocked) ? 'available' : entry.status;
+        const rawEntry = userAvail[idx] || { status: 'available', reason: '', submitted: false };
+        // Jika lewat cutoff tgl 22 dan pelayan belum konfirmasi manual, otomatis dianggap Siap
+        const effectiveStatus = (isLocked && !rawEntry.submitted) ? 'available' : rawEntry.status;
         const isAvail = effectiveStatus === 'available';
 
         return `
-          <div class="bg-white rounded-2xl border ${isAvail ? 'border-slate-200' : 'border-rose-200 bg-rose-50/30'} ${isCutoffLocked ? 'opacity-85' : ''} p-3.5 shadow-2xs space-y-2.5">
+          <div class="bg-white rounded-2xl border ${isAvail ? 'border-slate-200' : 'border-rose-200 bg-rose-50/30'} p-3.5 shadow-2xs space-y-2.5 ${isLocked ? 'opacity-85' : ''}">
             <div class="flex items-center justify-between gap-2">
               <div>
                 <div class="font-display font-bold text-xs text-slate-900">${escapeHtml(week.label)} • <span class="text-indigo-600">${escapeHtml(week.date)}</span></div>
                 <div class="text-[11px] text-slate-500">${escapeHtml(week.theme || '')}</div>
               </div>
               <div class="inline-flex rounded-xl bg-slate-100 p-1 border border-slate-200/80 shrink-0">
-                <button type="button" ${isCutoffLocked ? 'disabled' : `onclick="setPelayanWeekStatus(${idx}, 'available')"`}
-                  class="px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${isCutoffLocked ? 'cursor-not-allowed' : 'cursor-pointer'} ${isAvail ? 'bg-emerald-600 text-white shadow-2xs' : 'text-slate-600'}">
+                <button type="button" ${isLocked ? 'disabled' : `onclick="setPelayanWeekStatus(${idx}, 'available')"`}
+                  class="px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${isLocked ? 'cursor-not-allowed' : 'cursor-pointer'} ${isAvail ? 'bg-emerald-600 text-white shadow-2xs' : 'text-slate-600'}">
                   Bisa
                 </button>
-                <button type="button" ${isCutoffLocked ? 'disabled' : `onclick="setPelayanWeekStatus(${idx}, 'unavailable')"`}
-                  class="px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${isCutoffLocked ? 'cursor-not-allowed' : 'cursor-pointer'} ${!isAvail ? 'bg-rose-600 text-white shadow-2xs' : 'text-slate-600'}">
+                <button type="button" ${isLocked ? 'disabled' : `onclick="setPelayanWeekStatus(${idx}, 'unavailable')"`}
+                  class="px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${isLocked ? 'cursor-not-allowed' : 'cursor-pointer'} ${!isAvail ? 'bg-rose-600 text-white shadow-2xs' : 'text-slate-600'}">
                   Berhalangan
                 </button>
               </div>
             </div>
             ${!isAvail ? `
               <div>
-                <input type="text" ${isCutoffLocked ? 'disabled' : ''} value="${escapeHtml(entry.reason || '')}" oninput="setPelayanWeekReason(${idx}, this.value)"
+                <input type="text" value="${escapeHtml(rawEntry.reason || '')}" ${isLocked ? 'disabled' : `oninput="setPelayanWeekReason(${idx}, this.value)"`}
                   placeholder="Alasan berhalangan (opsional, misal: luar kota)"
-                  class="w-full rounded-xl border border-rose-200 bg-white disabled:bg-slate-100 disabled:text-slate-500 px-3 py-1.5 text-xs text-slate-800 focus:border-rose-400 focus:outline-none">
+                  class="w-full rounded-xl border border-rose-200 bg-white px-3 py-1.5 text-xs text-slate-800 focus:border-rose-400 focus:outline-none disabled:bg-slate-100">
               </div>
             ` : ''}
           </div>
         `;
       }).join('');
-
-      const saveBtn = document.getElementById('pelayan-save-avail-btn');
-      if (saveBtn) {
-        if (isCutoffLocked) {
-          saveBtn.disabled = true;
-          saveBtn.className = 'w-full py-3 rounded-xl bg-slate-300 text-slate-500 font-display font-bold text-xs flex items-center justify-center gap-2 cursor-not-allowed';
-          saveBtn.innerHTML = `<i data-lucide="lock" class="w-4 h-4"></i><span>Konfirmasi Ditutup (Lewat Tanggal 22)</span>`;
-        } else {
-          saveBtn.disabled = false;
-          saveBtn.className = 'w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 active:scale-[0.99] text-white font-display font-bold text-xs shadow-lg shadow-indigo-600/20 flex items-center justify-center gap-2 transition cursor-pointer';
-          saveBtn.innerHTML = `<i data-lucide="check-circle-2" class="w-4 h-4"></i><span>Simpan Konfirmasi Pelayanan</span>`;
-        }
-      }
 
       // Render My Duties & Church Schedule
       const myDuties = [];
@@ -2592,18 +2575,13 @@
           </div>
         `;
       }).join('');
-
       lucide.createIcons();
     }
 
     function setPelayanWeekStatus(weekIdx, status) {
       const user = getCurrentUser();
       const period = getActivePeriod();
-      if (!user || !period) return;
-      if (getPeriodCutoffInfo(period).isPassed) {
-        showToast('Batas Waktu Berakhir', 'Periode konfirmasi telah ditutup setelah tanggal 22.', 'warning');
-        return;
-      }
+      if (!user || !period || getPeriodCutoffInfo(period).isClosed) return;
       appState.availability[period.id][user.id][weekIdx].status = status;
       if (status === 'available') {
         appState.availability[period.id][user.id][weekIdx].reason = '';
@@ -2614,7 +2592,7 @@
     function setPelayanWeekReason(weekIdx, reason) {
       const user = getCurrentUser();
       const period = getActivePeriod();
-      if (!user || !period || getPeriodCutoffInfo(period).isPassed) return;
+      if (!user || !period || getPeriodCutoffInfo(period).isClosed) return;
       appState.availability[period.id][user.id][weekIdx].reason = reason;
     }
 
@@ -2623,8 +2601,8 @@
       const period = getActivePeriod();
       if (!user || !period) return;
 
-      if (getPeriodCutoffInfo(period).isPassed) {
-        showToast('Konfirmasi Ditutup', 'Batas waktu tanggal 22 sudah terlewati. Anda otomatis dianggap siap melayani.', 'warning');
+      if (getPeriodCutoffInfo(period).isClosed) {
+        showToast('Batas Waktu Berakhir', 'Konfirmasi periode ini sudah terkunci karena melewati tanggal 22.', 'warning');
         renderPelayanStandaloneView();
         return;
       }
@@ -2744,7 +2722,7 @@
       'admin-ministries': { title: 'Jenis Pelayanan', subtitle: 'Kelola daftar master bidang pelayanan yang tersedia di gereja' },
       'admin-ibadah': { title: 'Daftar Ibadah', subtitle: 'Kelola daftar ibadah gereja beserta template pelayanan bawaannya' },
       'admin-templates': { title: 'Template Pelayanan', subtitle: 'Buat paket susunan posisi pelayanan untuk mempermudah penjadwalan' },
-      'admin-users': { title: 'Data Pelayan', subtitle: 'Kelola akun pelayan yang terdaftar, perbarui profil, atau hapus akun' },
+      'admin-users': { title: 'Data Pelayan', subtitle: 'Kelola informasi profil, role, bidang pelayanan, atau hapus akun pelayan' },
       'admin-approvals': { title: 'User Approval', subtitle: 'Setujui atau kelola pendaftaran akun dengan role Petugas' }
     };
 
@@ -2799,42 +2777,49 @@
       const period = getActivePeriod();
       if (!period) return;
 
+      const cutoffInfo = getPeriodCutoffInfo(period);
+      const isCutoffPassed = cutoffInfo.isClosed;
+
       const roleFilterEl = document.getElementById('matrix-role-filter');
       const prevRoleVal = roleFilterEl.value || 'all';
       roleFilterEl.innerHTML = `<option value="all">Semua Bidang Pelayanan</option>` +
         appState.ministries.map(m => `<option value="${escapeHtml(m.name)}" ${prevRoleVal === m.name ? 'selected' : ''}>${escapeHtml(m.name)}</option>`).join('');
+      syncSearchableSelectButton(roleFilterEl);
 
       const searchQ = (document.getElementById('matrix-search').value || '').trim().toLowerCase();
       const selectedRole = roleFilterEl.value;
       const statusFilter = document.getElementById('matrix-status-filter').value;
-      const cutoff = getPeriodCutoffInfo(period);
 
       const allUsers = [...appState.users].sort((a, b) => a.name.localeCompare(b.name, 'id'));
       const totalUsers = allUsers.length;
-      let submittedCount = 0;
+      let confirmedOrAutoCount = 0;
+      let pendingCount = 0;
       const weeklyReadyCounts = new Array(period.weeks.length).fill(0);
 
       allUsers.forEach(u => {
         const uAvail = appState.availability[period.id]?.[u.id] || [];
-        const isManualSubmitted = uAvail.length && uAvail.every(w => w.submitted);
-        if (isManualSubmitted || cutoff.isPassed) submittedCount++;
+        const isSubmitted = uAvail.length && uAvail.every(w => w.submitted);
+        const isAutoCutoff = !isSubmitted && isCutoffPassed;
+
+        if (isSubmitted || isAutoCutoff) confirmedOrAutoCount++;
+        else pendingCount++;
+
         period.weeks.forEach((_, wIdx) => {
-          const entry = uAvail[wIdx] || { status: 'available', submitted: false };
-          const effectiveStatus = (!entry.submitted && cutoff.isPassed) ? 'available' : entry.status;
+          const rawStatus = uAvail[wIdx]?.status || 'available';
+          const effectiveStatus = isAutoCutoff ? 'available' : rawStatus;
           if (effectiveStatus === 'available') {
             weeklyReadyCounts[wIdx]++;
           }
         });
       });
 
-      const pendingCount = Math.max(0, totalUsers - submittedCount);
-      const submittedPct = totalUsers ? Math.round((submittedCount / totalUsers) * 100) : 0;
+      const submittedPct = totalUsers ? Math.round((confirmedOrAutoCount / totalUsers) * 100) : 0;
       const avgReady = period.weeks.length
-        ? (weeklyReadyCounts.reduce((acc, v) => acc + v, 0) / period.weeks.length).toFixed(1)
+        ? Math.round(weeklyReadyCounts.reduce((acc, v) => acc + v, 0) / period.weeks.length)
         : 0;
 
       document.getElementById('stat-total-ministers').textContent = totalUsers;
-      document.getElementById('stat-submitted-count').textContent = submittedCount;
+      document.getElementById('stat-submitted-count').textContent = confirmedOrAutoCount;
       document.getElementById('stat-submitted-pct').textContent = `${submittedPct}%`;
       document.getElementById('stat-submitted-bar').style.width = `${submittedPct}%`;
       document.getElementById('stat-pending-count').textContent = pendingCount;
@@ -2845,13 +2830,13 @@
         const matchRole = selectedRole === 'all' || (u.ministries || []).includes(selectedRole);
         const uAvail = appState.availability[period.id]?.[u.id] || [];
         const isSubmitted = uAvail.length && uAvail.every(w => w.submitted);
-        const isAutoCutoff = !isSubmitted && cutoff.isPassed;
-        const hasUnavail = uAvail.some(w => (w.submitted || !cutoff.isPassed) && w.status === 'unavailable');
+        const isAutoCutoff = !isSubmitted && isCutoffPassed;
+        const hasUnavail = !isAutoCutoff && uAvail.some(w => w.status === 'unavailable');
 
         let matchStatus = true;
         if (statusFilter === 'submitted') matchStatus = isSubmitted;
         else if (statusFilter === 'auto_cutoff') matchStatus = isAutoCutoff;
-        else if (statusFilter === 'pending') matchStatus = !isSubmitted && !cutoff.isPassed;
+        else if (statusFilter === 'pending') matchStatus = !isSubmitted && !isCutoffPassed;
         else if (statusFilter === 'has_unavailable') matchStatus = hasUnavail;
 
         return matchSearch && matchRole && matchStatus;
@@ -2862,7 +2847,7 @@
         <tr class="bg-slate-900 text-white text-xs uppercase tracking-wider">
           <th class="py-3.5 px-4 font-semibold sticky left-0 bg-slate-900 z-10 min-w-[210px]">Nama Pelayan</th>
           <th class="py-3.5 px-4 font-semibold min-w-[160px]">Bidang Pelayanan</th>
-          <th class="py-3.5 px-4 font-semibold text-center min-w-[130px]">Konfirmasi</th>
+          <th class="py-3.5 px-4 font-semibold text-center min-w-[140px]">Konfirmasi</th>
           ${period.weeks.map(w => `
             <th class="py-3.5 px-3 font-semibold text-center min-w-[130px]">
               <div>${escapeHtml(w.label)}</div>
@@ -2885,11 +2870,18 @@
         tbody.innerHTML = filteredUsers.map(u => {
           const uAvail = appState.availability[period.id]?.[u.id] || [];
           const isSubmitted = uAvail.length && uAvail.every(w => w.submitted);
-          const isAutoCutoff = !isSubmitted && cutoff.isPassed;
+          const isAutoCutoff = !isSubmitted && isCutoffPassed;
+
+          let confirmBadgeHtml = `<span class="px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-100 text-amber-700">Belum Isi</span>`;
+          if (isSubmitted) {
+            confirmBadgeHtml = `<span class="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700">Sudah Isi</span>`;
+          } else if (isAutoCutoff) {
+            confirmBadgeHtml = `<span class="px-2.5 py-1 rounded-full text-[10px] font-bold bg-indigo-100 text-indigo-700">Auto-Siap (Tgl 22)</span>`;
+          }
 
           const weekCells = period.weeks.map((w, wIdx) => {
-            const entry = uAvail[wIdx] || { status: 'available', reason: '', submitted: false };
-            const effectiveStatus = (!entry.submitted && cutoff.isPassed) ? 'available' : entry.status;
+            const entry = uAvail[wIdx] || { status: 'available', reason: '' };
+            const effectiveStatus = isAutoCutoff ? 'available' : entry.status;
             const isAvail = effectiveStatus === 'available';
             return `
               <td class="py-2.5 px-3 text-center">
@@ -2906,13 +2898,6 @@
               </td>
             `;
           }).join('');
-
-          let confirmBadgeHtml = `<span class="px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-100 text-amber-700">Belum Isi</span>`;
-          if (isSubmitted) {
-            confirmBadgeHtml = `<span class="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700">Sudah Isi</span>`;
-          } else if (isAutoCutoff) {
-            confirmBadgeHtml = `<span class="px-2.5 py-1 rounded-full text-[10px] font-bold bg-indigo-100 text-indigo-700" title="Otomatis dianggap siap melayani karena melewati batas tanggal 22">Auto-Siap (Tgl 22)</span>`;
-          }
 
           return `
             <tr class="hover:bg-slate-50/90 transition">
@@ -2950,15 +2935,13 @@
       const period = getActivePeriod();
       if (!user || !period) return;
 
-      const cutoff = getPeriodCutoffInfo(period);
-      const entry = appState.availability[period.id]?.[userId]?.[weekIdx] || { status: 'available', reason: '', submitted: false };
-      const effectiveStatus = (!entry.submitted && cutoff.isPassed) ? 'available' : entry.status;
-      matrixOverrideContext = { userId, weekIdx, status: effectiveStatus };
+      const entry = appState.availability[period.id]?.[userId]?.[weekIdx] || { status: 'available', reason: '' };
+      matrixOverrideContext = { userId, weekIdx, status: entry.status };
 
       document.getElementById('override-modal-title').textContent = user.name;
       document.getElementById('override-modal-sub').textContent = `${period.weeks[weekIdx].label} • ${period.weeks[weekIdx].date}`;
       document.getElementById('override-reason-input').value = entry.reason || '';
-      selectOverrideStatus(effectiveStatus);
+      selectOverrideStatus(entry.status);
 
       const modal = document.getElementById('modal-matrix-override');
       modal.classList.remove('hidden');
@@ -3005,6 +2988,9 @@
       const period = getActivePeriod();
       if (!period) return;
 
+      const cutoffInfo = getPeriodCutoffInfo(period);
+      const isCutoffPassed = cutoffInfo.isClosed;
+
       const ibadahSelect = document.getElementById('scheduler-ibadah-select');
       if (!appState.ibadahList.some(i => i.id === period.ibadahId)) {
         period.ibadahId = appState.ibadahList[0]?.id || 'ibd-1';
@@ -3012,10 +2998,10 @@
       ibadahSelect.innerHTML = appState.ibadahList.map(ibd =>
         `<option value="${ibd.id}" ${ibd.id === period.ibadahId ? 'selected' : ''}>${escapeHtml(ibd.name)}</option>`
       ).join('');
+      syncSearchableSelectButton(ibadahSelect);
 
       const activeIbadahId = period.ibadahId;
       const strictRole = document.getElementById('sched-strict-role').checked;
-      const cutoffInfo = getPeriodCutoffInfo(period);
 
       const monthlyDutyCounts = {};
       appState.users.forEach(u => { monthlyDutyCounts[u.id] = 0; });
@@ -3077,8 +3063,8 @@
 
               const optionsListHtml = candidates.map(u => {
                 const availEntry = appState.availability[period.id]?.[u.id]?.[wIdx] || { status: 'available', submitted: false };
-                const effectiveStatus = (!availEntry.submitted && cutoffInfo.isPassed) ? 'available' : availEntry.status;
-                const isUnavailable = effectiveStatus === 'unavailable';
+                const isAutoCutoff = !availEntry.submitted && isCutoffPassed;
+                const isUnavailable = !isAutoCutoff && availEntry.status === 'unavailable';
                 const duplicateSlotLabel = assignedInSameWeekIbadah[u.id];
                 const isDuplicateHere = duplicateSlotLabel && u.id !== selectedUserId;
                 const otherIbadahNote = assignedInOtherIbadahSameWeek[u.id];
@@ -3125,7 +3111,6 @@
                       <i data-lucide="chevron-down" class="w-3.5 h-3.5 text-slate-400 shrink-0"></i>
                     </button>
 
-                    <!-- Searchable A-Z Dropdown Panel -->
                     <div id="${pickerId}" onclick="event.stopPropagation()"
                       class="minister-picker-panel hidden absolute left-0 right-0 mt-1 z-30 bg-white rounded-xl border border-slate-200 shadow-xl overflow-hidden">
                       <div class="p-2 border-b border-slate-100 bg-slate-50">
@@ -3170,7 +3155,6 @@
               </div>
             </div>
 
-            <!-- Card Footer Actions: Add Manual, Add Template, Copy From -->
             <div class="px-4 py-3 bg-slate-50 border-t border-slate-100 rounded-b-2xl flex flex-wrap items-center gap-2">
               <button type="button" onclick="openWeekAddSlotModal(${wIdx})"
                 class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold shadow-2xs transition cursor-pointer">
@@ -3216,6 +3200,7 @@
 
     function toggleMinisterPicker(pickerId, e) {
       if (e) e.stopPropagation();
+      closeGlobalSelectPopover();
       const target = document.getElementById(pickerId);
       const wasHidden = target ? target.classList.contains('hidden') : true;
 
@@ -3311,6 +3296,7 @@
       select.innerHTML = appState.ministries.map(m =>
         `<option value="${escapeHtml(m.name)}">${escapeHtml(m.name)}</option>`
       ).join('');
+      syncSearchableSelectButton(select);
       document.getElementById('week-slot-label-input').value = '';
       syncManualSlotLabelPlaceholder(select.value);
 
@@ -3356,6 +3342,7 @@
       select.innerHTML = appState.templates.map(t =>
         `<option value="${t.id}">${escapeHtml(t.name)} (${t.slots.length} posisi)</option>`
       ).join('');
+      syncSearchableSelectButton(select);
 
       const modal = document.getElementById('modal-week-add-template');
       modal.classList.remove('hidden');
@@ -3401,13 +3388,17 @@
       document.getElementById('week-copy-target-idx').value = weekIdx;
       document.getElementById('modal-week-copy-subtitle').textContent = `Target: ${period.weeks[weekIdx].label} (${period.weeks[weekIdx].date})`;
 
-      document.getElementById('week-copy-ibadah-select').innerHTML = appState.ibadahList.map(ibd =>
+      const ibdSel = document.getElementById('week-copy-ibadah-select');
+      ibdSel.innerHTML = appState.ibadahList.map(ibd =>
         `<option value="${ibd.id}">${escapeHtml(ibd.name)}</option>`
       ).join('');
+      syncSearchableSelectButton(ibdSel);
 
-      document.getElementById('week-copy-week-select').innerHTML = period.weeks.map((w, idx) =>
+      const wkSel = document.getElementById('week-copy-week-select');
+      wkSel.innerHTML = period.weeks.map((w, idx) =>
         `<option value="${idx}">${escapeHtml(w.label)} (${escapeHtml(w.date)})</option>`
       ).join('');
+      syncSearchableSelectButton(wkSel);
 
       const modal = document.getElementById('modal-week-copy-from');
       modal.classList.remove('hidden');
@@ -3447,7 +3438,7 @@
       if (!period) return;
       const activeIbadahId = period.ibadahId;
       const strictRole = document.getElementById('sched-strict-role').checked;
-      const cutoffInfo = getPeriodCutoffInfo(period);
+      const isCutoffPassed = getPeriodCutoffInfo(period).isClosed;
 
       const dutyCount = {};
       appState.users.forEach(u => { dutyCount[u.id] = 0; });
@@ -3476,7 +3467,8 @@
             .filter(u => {
               if (usedThisWeekAndIbadah.has(u.id)) return false;
               const entry = appState.availability[period.id]?.[u.id]?.[wIdx] || { status: 'available', submitted: false };
-              const effectiveStatus = (!entry.submitted && cutoffInfo.isPassed) ? 'available' : entry.status;
+              const isAutoCutoff = !entry.submitted && isCutoffPassed;
+              const effectiveStatus = isAutoCutoff ? 'available' : entry.status;
               if (effectiveStatus === 'unavailable') return false;
               if (strictRole && !(u.ministries || []).includes(slot.ministryName)) return false;
               return true;
@@ -3566,11 +3558,13 @@
       const prevIbd = ibdFilter.value || 'all';
       ibdFilter.innerHTML = `<option value="all" ${prevIbd === 'all' ? 'selected' : ''}>Semua Ibadah</option>` +
         appState.ibadahList.map(i => `<option value="${i.id}" ${prevIbd === i.id ? 'selected' : ''}>${escapeHtml(i.name)}</option>`).join('');
+      syncSearchableSelectButton(ibdFilter);
 
       const mggFilter = document.getElementById('broadcast-minggu-filter');
       const prevMgg = mggFilter.value || 'all';
       mggFilter.innerHTML = `<option value="all" ${prevMgg === 'all' ? 'selected' : ''}>Semua Minggu</option>` +
         period.weeks.map((w, idx) => `<option value="${idx}" ${prevMgg === String(idx) ? 'selected' : ''}>${escapeHtml(w.label)} (${escapeHtml(w.date)})</option>`).join('');
+      syncSearchableSelectButton(mggFilter);
 
       const container = document.getElementById('final-schedule-dynamic-container');
 
@@ -4023,6 +4017,7 @@
       tplSelect.innerHTML = appState.templates.map(t =>
         `<option value="${t.id}" ${item && item.templateId === t.id ? 'selected' : ''}>${escapeHtml(t.name)}</option>`
       ).join('');
+      syncSearchableSelectButton(tplSelect);
 
       const modal = document.getElementById('modal-ibadah-crud');
       modal.classList.remove('hidden');
@@ -4129,6 +4124,8 @@
         <button type="button" onclick="removeTemplateSlotRow(this)" class="col-span-1 text-rose-500 hover:text-rose-700 font-bold text-base cursor-pointer">&times;</button>
       `;
       editor.appendChild(row);
+      const addedSelect = row.querySelector('select');
+      if (addedSelect) enhanceSelectWithSearch(addedSelect);
     }
 
     function removeTemplateSlotRow(btn) {
@@ -4186,46 +4183,47 @@
     // =========================================================================
     function renderAdminUsersView() {
       const minFilterEl = document.getElementById('admin-users-ministry-filter');
-      const prevMin = minFilterEl.value || 'all';
+      const prevMinVal = minFilterEl.value || 'all';
       minFilterEl.innerHTML = `<option value="all">Semua Bidang Pelayanan</option>` +
-        appState.ministries.map(m => `<option value="${escapeHtml(m.name)}" ${prevMin === m.name ? 'selected' : ''}>${escapeHtml(m.name)}</option>`).join('');
+        appState.ministries.map(m => `<option value="${escapeHtml(m.name)}" ${prevMinVal === m.name ? 'selected' : ''}>${escapeHtml(m.name)}</option>`).join('');
+      syncSearchableSelectButton(minFilterEl);
 
-      const query = (document.getElementById('admin-users-search').value || '').trim().toLowerCase();
-      const selectedMin = minFilterEl.value;
+      const searchQ = (document.getElementById('admin-users-search').value || '').trim().toLowerCase();
+      const selectedMinistry = minFilterEl.value;
       const selectedRole = document.getElementById('admin-users-role-filter').value;
 
       const sortedUsers = [...appState.users].sort((a, b) => a.name.localeCompare(b.name, 'id'));
-      const filtered = sortedUsers.filter(u => {
-        const matchQuery = !query ||
-          u.name.toLowerCase().includes(query) ||
-          u.username.toLowerCase().includes(query) ||
-          (u.whatsapp || '').toLowerCase().includes(query);
-        const matchMin = selectedMin === 'all' || (u.ministries || []).includes(selectedMin);
+      const filteredUsers = sortedUsers.filter(u => {
+        const matchSearch = !searchQ ||
+          u.name.toLowerCase().includes(searchQ) ||
+          u.username.toLowerCase().includes(searchQ) ||
+          (u.whatsapp || '').toLowerCase().includes(searchQ);
+        const matchMinistry = selectedMinistry === 'all' || (u.ministries || []).includes(selectedMinistry);
         const matchRole = selectedRole === 'all' || u.role === selectedRole;
-        return matchQuery && matchMin && matchRole;
+        return matchSearch && matchMinistry && matchRole;
       });
 
-      document.getElementById('admin-users-count-pill').textContent = `${filtered.length} dari ${sortedUsers.length} Akun`;
+      document.getElementById('admin-users-count-pill').textContent = `${filteredUsers.length} Akun Terdaftar`;
 
       const tbody = document.getElementById('admin-users-tbody');
-      if (filtered.length === 0) {
+      if (filteredUsers.length === 0) {
         tbody.innerHTML = `
           <tr>
             <td colspan="5" class="py-8 px-5 text-center text-xs text-slate-400">
-              Tidak ditemukan data pelayan yang sesuai dengan filter pencarian.
+              Tidak ada data pelayan yang sesuai dengan pencarian atau filter.
             </td>
           </tr>
         `;
         return;
       }
 
-      tbody.innerHTML = filtered.map(u => {
+      tbody.innerHTML = filteredUsers.map(u => {
         const isCurrent = u.id === appState.currentUserId;
         let roleBadge = `<span class="px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[10px] font-bold">Pelayan</span>`;
-        if (u.role === 'Petugas' && u.approvalStatus === 'pending') {
-          roleBadge = `<span class="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">Petugas (Pending)</span>`;
-        } else if (u.role === 'Petugas') {
-          roleBadge = `<span class="px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-bold">Petugas Aktif</span>`;
+        if (u.role === 'Petugas') {
+          roleBadge = u.approvalStatus === 'pending'
+            ? `<span class="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">Petugas (Pending)</span>`
+            : `<span class="px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-bold">Petugas Aktif</span>`;
         }
 
         return `
@@ -4233,11 +4231,11 @@
             <td class="py-3.5 px-5">
               <div class="font-bold text-slate-900">
                 ${escapeHtml(u.name)}
-                ${isCurrent ? '<span class="ml-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-600 text-[10px] font-semibold">Anda</span>' : ''}
+                ${isCurrent ? '<span class="ml-1 text-[10px] font-semibold text-indigo-600">(Akun Anda)</span>' : ''}
               </div>
               <div class="text-[11px] font-mono text-slate-400">@${escapeHtml(u.username)}</div>
             </td>
-            <td class="py-3.5 px-5 text-slate-600 font-mono text-[11px]">${escapeHtml(u.whatsapp || '-')}</td>
+            <td class="py-3.5 px-5 text-slate-600">${escapeHtml(u.whatsapp || '-')}</td>
             <td class="py-3.5 px-5">
               <div class="flex flex-wrap gap-1">
                 ${(u.ministries || []).map(m => `<span class="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[10px] font-semibold">${escapeHtml(m)}</span>`).join('')}
@@ -4270,7 +4268,11 @@
       document.getElementById('admin-edit-user-password').value = target.password;
       document.getElementById('admin-edit-user-name').value = target.name;
       document.getElementById('admin-edit-user-wa').value = target.whatsapp || '';
-      document.getElementById('admin-edit-user-role').value = target.role === 'Petugas' ? 'Petugas' : 'Pelayan';
+
+      const roleSel = document.getElementById('admin-edit-user-role');
+      roleSel.value = target.role === 'Petugas' ? 'Petugas' : 'Pelayan';
+      syncSearchableSelectButton(roleSel);
+
       document.getElementById('admin-edit-user-error').classList.add('hidden');
 
       const grid = document.getElementById('admin-edit-user-ministries-grid');
@@ -4306,12 +4308,12 @@
       const errBox = document.getElementById('admin-edit-user-error');
 
       if (!username || /\s/.test(username)) {
-        errBox.textContent = 'Username tidak valid atau mengandung spasi.';
+        errBox.textContent = 'Username wajib diisi dan tidak boleh mengandung spasi.';
         errBox.classList.remove('hidden');
         return;
       }
-      if (appState.users.some(u => u.id !== target.id && u.username.toLowerCase() === username)) {
-        errBox.textContent = 'Username sudah digunakan oleh akun lain.';
+      if (appState.users.some(u => u.id !== userId && u.username.toLowerCase() === username)) {
+        errBox.textContent = 'Username sudah digunakan oleh pelayan lain.';
         errBox.classList.remove('hidden');
         return;
       }
@@ -4332,11 +4334,6 @@
       saveState();
       await dbUpsertUser(target);
       closeModal('modal-admin-edit-user');
-
-      if (target.id === appState.currentUserId) {
-        document.getElementById('sidebar-user-name').textContent = target.name;
-        document.getElementById('sidebar-user-username').textContent = '@' + target.username;
-      }
       renderAdminUsersView();
       showToast('Data Pelayan Diperbarui', `Informasi akun ${target.name} berhasil disimpan.`, 'success');
     }
@@ -4362,32 +4359,31 @@
       const deletedName = target.name;
       appState.users = appState.users.filter(u => u.id !== userId);
 
-      const scheduleUpdatePromises = [];
-      appState.periods.forEach(period => {
-        if (appState.availability[period.id]) {
-          delete appState.availability[period.id][userId];
+      // Bersihkan ketersediaan & slot jadwal pelayan yang dihapus
+      const scheduleSaves = [];
+      appState.periods.forEach(p => {
+        if (appState.availability[p.id]) {
+          delete appState.availability[p.id][userId];
         }
-        appState.ibadahList.forEach(ibd => {
-          period.weeks.forEach((_, wIdx) => {
-            const assigns = appState.schedules[period.id]?.[ibd.id]?.[wIdx];
-            if (assigns) {
-              let changed = false;
-              Object.keys(assigns).forEach(slotId => {
-                if (assigns[slotId] === userId) {
-                  delete assigns[slotId];
-                  changed = true;
-                }
-              });
-              if (changed) {
-                scheduleUpdatePromises.push(dbSaveScheduleWeek(period.id, ibd.id, wIdx, assigns));
+        p.weeks.forEach((_, wIdx) => {
+          appState.ibadahList.forEach(ibd => {
+            const assigns = getScheduleAssignments(p.id, ibd.id, wIdx);
+            let changed = false;
+            Object.keys(assigns).forEach(slotId => {
+              if (assigns[slotId] === userId) {
+                delete assigns[slotId];
+                changed = true;
               }
+            });
+            if (changed) {
+              scheduleSaves.push(dbSaveScheduleWeek(p.id, ibd.id, wIdx, assigns));
             }
           });
         });
       });
 
       saveState();
-      await Promise.all([dbDeleteUser(userId), ...scheduleUpdatePromises]);
+      await Promise.all([dbDeleteUser(userId), ...scheduleSaves]);
       closeModal('modal-admin-delete-user');
       renderAdminUsersView();
       showToast('Akun Pelayan Dihapus', `Akun ${deletedName} telah dihapus dari sistem.`, 'info');
@@ -4397,34 +4393,28 @@
     // PAGE F: ADMINISTRASI -> USER APPROVAL
     // =========================================================================
     function renderAdminApprovalsView() {
-      const pendingPetugas = appState.users.filter(u => u.role === 'Petugas' && u.approvalStatus === 'pending');
-      const approvedPetugas = appState.users.filter(u => u.role === 'Petugas' && u.approvalStatus === 'approved');
+      const pendingUsers = appState.users.filter(u => u.role === 'Petugas' && u.approvalStatus === 'pending');
+      const approvedPetugas = appState.users.filter(u => u.role === 'Petugas' && u.approvalStatus !== 'pending');
 
-      document.getElementById('approval-pending-pill').textContent = `${pendingPetugas.length} Menunggu`;
+      document.getElementById('approval-pending-pill').textContent = `${pendingUsers.length} Menunggu`;
 
       const pendingTbody = document.getElementById('approval-pending-tbody');
-      if (pendingPetugas.length === 0) {
-        pendingTbody.innerHTML = `
-          <tr>
-            <td colspan="4" class="py-6 px-5 text-center text-xs text-slate-400">
-              Tidak ada pendaftaran Petugas yang menunggu persetujuan.
-            </td>
-          </tr>
-        `;
+      if (pendingUsers.length === 0) {
+        pendingTbody.innerHTML = `<tr><td colspan="4" class="py-6 px-5 text-center text-xs text-slate-400">Tidak ada pendaftaran Petugas yang menunggu persetujuan.</td></tr>`;
       } else {
-        pendingTbody.innerHTML = pendingPetugas.map(u => `
+        pendingTbody.innerHTML = pendingUsers.map(u => `
           <tr class="hover:bg-slate-50">
-            <td class="py-3 px-5">
+            <td class="py-3.5 px-5">
               <div class="font-bold text-xs text-slate-900">${escapeHtml(u.name)}</div>
               <div class="text-[11px] font-mono text-slate-400">@${escapeHtml(u.username)}</div>
             </td>
-            <td class="py-3 px-5 text-xs text-slate-600">${escapeHtml(u.whatsapp || '-')}</td>
-            <td class="py-3 px-5">
+            <td class="py-3.5 px-5 text-xs text-slate-600">${escapeHtml(u.whatsapp || '-')}</td>
+            <td class="py-3.5 px-5">
               <div class="flex flex-wrap gap-1">${(u.ministries || []).map(m => `<span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-semibold">${escapeHtml(m)}</span>`).join('')}</div>
             </td>
-            <td class="py-3 px-5 text-right space-x-1.5">
-              <button type="button" onclick="approvePetugasUser('${u.id}')" class="px-3 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer">Setujui</button>
-              <button type="button" onclick="rejectOrRevokePetugasUser('${u.id}')" class="px-3 py-1 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold cursor-pointer">Tolak</button>
+            <td class="py-3.5 px-5 text-right space-x-1.5">
+              <button type="button" onclick="approvePetugasUser('${u.id}')" class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer">Setujui (Approve)</button>
+              <button type="button" onclick="rejectOrRevokePetugasUser('${u.id}')" class="px-3 py-1.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold cursor-pointer">Tolak</button>
             </td>
           </tr>
         `).join('');
@@ -4476,7 +4466,7 @@
     }
 
     // =========================================================================
-    // UTILITIES & INITIALIZATION
+    // UTILITIES & TOAST
     // =========================================================================
     function closeModal(modalId) {
       const modal = document.getElementById(modalId);
@@ -4526,14 +4516,270 @@
       }, 3400);
     }
 
+    // =========================================================================
+    // UNIVERSAL SEARCHABLE SELECT ENGINE (UNTUK SEMUA DROPDOWN DI SEMUA ROLE)
+    // =========================================================================
+    let activeSearchSelectEl = null;
+    let activeSearchTriggerBtn = null;
+    const enhancedSelectRegistry = new WeakMap();
+
+    function getSelectSelectedLabel(selectEl) {
+      if (!selectEl || !selectEl.options || selectEl.options.length === 0) return '-- Pilih --';
+      const idx = selectEl.selectedIndex >= 0 ? selectEl.selectedIndex : 0;
+      return selectEl.options[idx]?.textContent?.trim() || '-- Pilih --';
+    }
+
+    function syncSearchableSelectButton(selectEl) {
+      const reg = enhancedSelectRegistry.get(selectEl);
+      if (!reg) return;
+      reg.labelSpan.textContent = getSelectSelectedLabel(selectEl);
+      reg.button.disabled = Boolean(selectEl.disabled);
+    }
+
+    function enhanceSelectWithSearch(selectEl) {
+      if (!selectEl || selectEl.tagName !== 'SELECT' || enhancedSelectRegistry.has(selectEl)) return;
+
+      const isPelayanHeaderSelect = selectEl.id === 'pelayan-period-select';
+      const isGhostPeriodSelect = selectEl.id === 'petugas-period-select';
+      const isTemplateColSelect = selectEl.classList.contains('tpl-slot-ministry');
+
+      selectEl.classList.add('sr-only');
+      selectEl.setAttribute('tabindex', '-1');
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+
+      if (isPelayanHeaderSelect) {
+        btn.className = 'inline-flex items-center justify-between gap-2 bg-indigo-950/90 hover:bg-indigo-950 text-white text-xs font-bold rounded-lg px-2.5 py-1.5 border border-indigo-400/30 focus:outline-none cursor-pointer min-w-[140px] max-w-[195px] transition';
+      } else if (isGhostPeriodSelect) {
+        btn.className = 'inline-flex items-center justify-between gap-2 bg-transparent hover:bg-white/70 text-xs font-bold text-slate-800 pl-2.5 pr-2 py-1 rounded-lg focus:outline-none cursor-pointer min-w-[135px] transition';
+      } else if (isTemplateColSelect) {
+        btn.className = 'col-span-5 inline-flex items-center justify-between gap-1.5 rounded-xl border border-slate-300 bg-slate-50 hover:bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none cursor-pointer min-w-0 transition';
+      } else {
+        const isFullWidth = selectEl.classList.contains('w-full');
+        btn.className = `${isFullWidth ? 'w-full' : 'min-w-[150px]'} inline-flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/80 hover:bg-white hover:border-indigo-300 px-3 py-2 text-xs font-semibold text-slate-800 focus:border-indigo-500 focus:outline-none cursor-pointer transition`;
+      }
+
+      const labelSpan = document.createElement('span');
+      labelSpan.className = 'truncate text-left';
+      labelSpan.textContent = getSelectSelectedLabel(selectEl);
+
+      const iconSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      iconSvg.setAttribute('viewBox', '0 0 24 24');
+      iconSvg.setAttribute('fill', 'none');
+      iconSvg.setAttribute('stroke', 'currentColor');
+      iconSvg.setAttribute('stroke-width', '2.2');
+      iconSvg.setAttribute('stroke-linecap', 'round');
+      iconSvg.setAttribute('stroke-linejoin', 'round');
+      iconSvg.className.baseVal = `w-3.5 h-3.5 shrink-0 ${isPelayanHeaderSelect ? 'text-indigo-300' : 'text-slate-400'}`;
+      iconSvg.innerHTML = '<path d="m6 9 6 6 6-6"/>';
+
+      btn.appendChild(labelSpan);
+      btn.appendChild(iconSvg);
+
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (selectEl.disabled) return;
+        if (activeSearchSelectEl === selectEl) {
+          closeGlobalSelectPopover();
+        } else {
+          openGlobalSelectPopover(selectEl, btn);
+        }
+      });
+
+      selectEl.insertAdjacentElement('afterend', btn);
+      enhancedSelectRegistry.set(selectEl, { button: btn, labelSpan });
+    }
+
+    function positionGlobalSelectPopover() {
+      if (!activeSearchSelectEl || !activeSearchTriggerBtn) return;
+      const popover = document.getElementById('global-select-popover');
+      if (!popover || popover.classList.contains('hidden')) return;
+
+      const rect = activeSearchTriggerBtn.getBoundingClientRect();
+      // Tutup otomatis jika tombol pemicu sudah tergulung keluar dari layar
+      if (rect.bottom < 0 || rect.top > window.innerHeight || rect.width === 0) {
+        closeGlobalSelectPopover();
+        return;
+      }
+
+      const optionsCount = activeSearchSelectEl.options ? activeSearchSelectEl.options.length : 1;
+      const popWidth = Math.max(rect.width, 220);
+      popover.style.width = `${Math.min(popWidth, window.innerWidth - 24)}px`;
+
+      const leftPos = Math.min(Math.max(12, rect.left), window.innerWidth - popover.offsetWidth - 12);
+      popover.style.left = `${leftPos}px`;
+
+      const spaceBelow = window.innerHeight - rect.bottom;
+      const estimatedHeight = Math.min(280, optionsCount * 36 + 52);
+      if (spaceBelow < estimatedHeight && rect.top > estimatedHeight) {
+        popover.style.top = `${Math.max(12, rect.top - estimatedHeight - 4)}px`;
+      } else {
+        popover.style.top = `${Math.min(window.innerHeight - estimatedHeight - 12, rect.bottom + 4)}px`;
+      }
+    }
+
+    function openGlobalSelectPopover(selectEl, triggerBtn) {
+      document.querySelectorAll('.minister-picker-panel').forEach(p => p.classList.add('hidden'));
+      openMinisterPickerId = null;
+
+      activeSearchSelectEl = selectEl;
+      activeSearchTriggerBtn = triggerBtn;
+      const popover = document.getElementById('global-select-popover');
+      const searchInp = document.getElementById('global-select-search-input');
+      const listEl = document.getElementById('global-select-options-list');
+
+      const options = Array.from(selectEl.options || []);
+      listEl.innerHTML = options.map((opt, idx) => {
+        const isSelected = idx === selectEl.selectedIndex;
+        const isDisabled = opt.disabled;
+        return `
+          <button type="button"
+            data-opt-index="${idx}"
+            data-search="${escapeHtml((opt.textContent || '').trim().toLowerCase())}"
+            ${isDisabled ? 'disabled' : `onclick="chooseGlobalSelectOption(${idx})"`}
+            class="w-full text-left px-3 py-2 text-xs flex items-center justify-between gap-2 transition ${
+              isDisabled
+                ? 'text-slate-400 bg-slate-50 cursor-not-allowed'
+                : isSelected
+                  ? 'bg-indigo-50 text-indigo-900 font-bold cursor-pointer'
+                  : 'text-slate-700 hover:bg-indigo-50/70 cursor-pointer'
+            }">
+            <span class="truncate">${escapeHtml(opt.textContent.trim())}</span>
+            ${isSelected ? '<span class="text-indigo-600 font-bold text-[11px] shrink-0">&#10003;</span>' : ''}
+          </button>
+        `;
+      }).join('');
+
+      popover.classList.remove('hidden');
+      positionGlobalSelectPopover();
+
+      searchInp.value = '';
+      filterGlobalSelectOptions('');
+      setTimeout(() => searchInp.focus(), 10);
+      lucide.createIcons();
+    }
+
+    function filterGlobalSelectOptions(query) {
+      const listEl = document.getElementById('global-select-options-list');
+      if (!listEl) return;
+      const q = (query || '').trim().toLowerCase();
+      let visibleCount = 0;
+
+      listEl.querySelectorAll('[data-search]').forEach(btn => {
+        const hay = btn.getAttribute('data-search') || '';
+        if (!q || hay.includes(q)) {
+          btn.classList.remove('hidden');
+          visibleCount++;
+        } else {
+          btn.classList.add('hidden');
+        }
+      });
+
+      let emptyMsg = listEl.querySelector('.global-select-empty');
+      if (visibleCount === 0) {
+        if (!emptyMsg) {
+          emptyMsg = document.createElement('div');
+          emptyMsg.className = 'global-select-empty px-3 py-3 text-center text-[11px] text-slate-400';
+          emptyMsg.textContent = 'Pilihan tidak ditemukan.';
+          listEl.appendChild(emptyMsg);
+        }
+      } else if (emptyMsg) {
+        emptyMsg.remove();
+      }
+    }
+
+    function handleGlobalSelectKeydown(e) {
+      if (e.key === 'Escape') {
+        closeGlobalSelectPopover();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        const firstVisible = document.querySelector('#global-select-options-list button[data-opt-index]:not(.hidden):not(:disabled)');
+        if (firstVisible) {
+          const idx = parseInt(firstVisible.getAttribute('data-opt-index'), 10);
+          chooseGlobalSelectOption(idx);
+        }
+      }
+    }
+
+    function chooseGlobalSelectOption(optIndex) {
+      if (!activeSearchSelectEl) return;
+      const selectEl = activeSearchSelectEl;
+      selectEl.selectedIndex = optIndex;
+      syncSearchableSelectButton(selectEl);
+      closeGlobalSelectPopover();
+      selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    function closeGlobalSelectPopover() {
+      const popover = document.getElementById('global-select-popover');
+      if (popover) popover.classList.add('hidden');
+      activeSearchSelectEl = null;
+      activeSearchTriggerBtn = null;
+    }
+
+    function initUniversalSearchableSelects() {
+      // Intercept programmatic select.value = '...' so UI trigger updates automatically
+      const nativeValueDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+      if (nativeValueDesc && !HTMLSelectElement.prototype._searchEnhancedPatched) {
+        Object.defineProperty(HTMLSelectElement.prototype, 'value', {
+          get() {
+            return nativeValueDesc.get.call(this);
+          },
+          set(val) {
+            nativeValueDesc.set.call(this, val);
+            syncSearchableSelectButton(this);
+          }
+        });
+        HTMLSelectElement.prototype._searchEnhancedPatched = true;
+      }
+
+      document.querySelectorAll('select').forEach(enhanceSelectWithSearch);
+
+      const observer = new MutationObserver(mutations => {
+        mutations.forEach(m => {
+          if (m.target && m.target.tagName === 'SELECT') {
+            enhanceSelectWithSearch(m.target);
+            syncSearchableSelectButton(m.target);
+          }
+          m.addedNodes.forEach(node => {
+            if (node.nodeType !== 1) return;
+            if (node.tagName === 'SELECT') {
+              enhanceSelectWithSearch(node);
+            } else if (node.querySelectorAll) {
+              node.querySelectorAll('select').forEach(enhanceSelectWithSearch);
+            }
+          });
+        });
+      });
+
+      observer.observe(document.body, { childList: true, subtree: true });
+    }
+
     window.addEventListener('click', () => {
       if (openMinisterPickerId) {
         document.querySelectorAll('.minister-picker-panel').forEach(p => p.classList.add('hidden'));
         openMinisterPickerId = null;
       }
+      if (activeSearchSelectEl) {
+        closeGlobalSelectPopover();
+      }
     });
 
+    window.addEventListener('resize', () => {
+      if (activeSearchSelectEl) positionGlobalSelectPopover();
+    });
+
+    window.addEventListener('scroll', (e) => {
+      if (!activeSearchSelectEl) return;
+      const popover = document.getElementById('global-select-popover');
+      // Abaikan jika yang di-scroll adalah daftar di dalam dropdown itu sendiri
+      if (popover && e.target instanceof Node && popover.contains(e.target)) return;
+      positionGlobalSelectPopover();
+    }, true);
+
     window.addEventListener('DOMContentLoaded', async () => {
+      initUniversalSearchableSelects();
       loadState();
       routeAuthenticatedUser();
       const connected = initSupabaseClient();
